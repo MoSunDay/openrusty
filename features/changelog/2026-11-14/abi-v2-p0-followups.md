@@ -3,7 +3,7 @@
 Commit: (working-tree, pre-initial-commit)
 
 ## Context
-- [abi-v2-p0.md](./abi-v2-p0.md) 评审遗留两条非阻塞跟进，本次闭环：① `log_on_no_route` 默认开启的 404 洪水容量评估；② `take_req_edits`（`session.rs`）消费者决策（消费/设上限/移除）。
+- [abi-v2-p0.md](../2026-11-06/abi-v2-p0.md) 评审遗留两条非阻塞跟进，本次闭环：① `log_on_no_route` 默认开启的 404 洪水容量评估；② `take_req_edits`（`session.rs`）消费者决策（消费/设上限/移除）。
 - 调查先行：`HostData` 每请求全新构建（`new_host_data` 于每插件懒实例化时调用，Store 随 session 生死；pooling allocator 仅是内存槽池，不跨请求复用实例）——**无跨请求残留/泄漏**；`take_req_edits` 全仓库零调用方；`instance.rs`/`linker_rewrite.rs` 注释声称"转发时重放 edits"已失实（转发实际消费 post-phase ctx）。
 
 ## Change Summary
