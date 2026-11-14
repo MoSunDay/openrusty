@@ -185,8 +185,7 @@ success and `-1` on invalid input; a `-1` mutates nothing.
 
 - Callable from post_read / rewrite / access / content. Effects are applied
   immediately to the request facts — `req_meta` reads from later plugins and
-  later phases see the rewritten values — and are recorded as edits consumed
-  by the gateway.
+  later phases see the rewritten values.
 - The rewritten path, query and headers are what gets forwarded upstream
   (this replaces the old pre-phase clone behavior). Route matching is NOT
   re-run: the route stays the one matched on the original path;

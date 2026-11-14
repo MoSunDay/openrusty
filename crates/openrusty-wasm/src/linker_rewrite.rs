@@ -1,14 +1,13 @@
 //! Request-rewrite imports (`req_set_uri`, `req_set_query`,
 //! `req_set_header`, `req_del_header`) and their pure helpers.
 //!
-//! Mirrors the resp_header_* dual pattern: each import mutates `ctx`
-//! immediately (so later plugins in the chain see the rewrite) and
-//! records a `ReqEdit` for the server to replay on the request it
-//! forwards upstream. Invalid input is refused with `-1` and leaves
-//! both `ctx` and the edit log untouched.
+//! Mirrors the resp_header_* pattern: each import mutates `ctx`
+//! immediately — later plugins in the chain and the server's forwarder
+//! (which consumes the post-phase ctx) both observe the rewrite.
+//! Invalid input is refused with `-1` and leaves `ctx` untouched.
 
 use crate::abi;
-use crate::instance::{HostData, ReqEdit};
+use crate::instance::HostData;
 use crate::mem;
 use wasmtime::{Caller, Linker};
 
@@ -32,8 +31,7 @@ pub(crate) fn link(linker: &mut Linker<HostData>) -> Result<(), wasmtime::Error>
                 return -1;
             }
             let d = caller.data_mut();
-            d.ctx.path = value.clone();
-            d.req_edits.push(ReqEdit::SetUri(value));
+            d.ctx.path = value;
             0
         },
     )?;
@@ -49,8 +47,7 @@ pub(crate) fn link(linker: &mut Linker<HostData>) -> Result<(), wasmtime::Error>
                 return -1;
             }
             let d = caller.data_mut();
-            d.ctx.query = value.clone();
-            d.req_edits.push(ReqEdit::SetQuery(value));
+            d.ctx.query = value;
             0
         },
     )?;
@@ -77,7 +74,6 @@ pub(crate) fn link(linker: &mut Linker<HostData>) -> Result<(), wasmtime::Error>
             }
             let d = caller.data_mut();
             set_header(&mut d.ctx.headers, &name, &val);
-            d.req_edits.push(ReqEdit::SetHeader(name, val));
             0
         },
     )?;
@@ -97,7 +93,6 @@ pub(crate) fn link(linker: &mut Linker<HostData>) -> Result<(), wasmtime::Error>
             }
             let d = caller.data_mut();
             del_header(&mut d.ctx.headers, &name);
-            d.req_edits.push(ReqEdit::DelHeader(name));
             0
         },
     )?;
@@ -259,7 +254,7 @@ mod tests {
     /// The happy path through a real instance: every rewrite mutates the
     /// live ctx facts and records one edit, in call order.
     #[test]
-    fn rewrites_mutate_ctx_and_record_edits_in_order() {
+    fn rewrites_mutate_ctx_in_order() {
         const REWRITE_MOD: &str = r#"
 (module
   (import "openrusty" "req_set_uri" (func $set_uri (param i32 i32) (result i32)))
@@ -307,19 +302,10 @@ mod tests {
             d.ctx.headers,
             vec![("X-Model".to_string(), "big".to_string())]
         );
-        assert_eq!(
-            d.req_edits,
-            vec![
-                ReqEdit::SetUri("/v2/chat".into()),
-                ReqEdit::SetQuery("model=x".into()),
-                ReqEdit::SetHeader("X-Model".into(), "big".into()),
-                ReqEdit::DelHeader("x-trace".into()),
-            ]
-        );
     }
 
-    /// Invalid rewrites are refused with -1 and leave the ctx facts and
-    /// the edit log untouched; an empty query is a valid clear.
+    /// Invalid rewrites are refused with -1 and leave the ctx facts
+    /// untouched; an empty query is a valid clear.
     #[test]
     fn invalid_rewrites_leave_state_untouched() {
         const BAD_MOD: &str = r#"
@@ -347,6 +333,5 @@ mod tests {
         let d = store.data();
         assert_eq!(d.ctx.path, "/echo");
         assert_eq!(d.ctx.query, "");
-        assert_eq!(d.req_edits, vec![ReqEdit::SetQuery(String::new())]);
     }
 }
