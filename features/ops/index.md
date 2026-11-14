@@ -38,6 +38,7 @@ Commit: 7fdc55d
 - 静态 TLS 证书在 reload 时不会重读 —— 证书轮换需重启网关（SNI 动态证书除外）。
 - upstream TLS 材料按证书文件路径寻址 —— 同路径换发新证书后，reload 沿用旧连接池（旧证书继续生效）；轮换 upstream 证书需更换文件路径再 reload，或重启网关。
 - 请求体最大 16MiB 且全程缓冲在内存 —— 大文件场景不适用，需另行限流/隔离部署。
+- `log_on_no_route` 默认开启的 404 容量账（实测：release、c=50 keep-alive、kv-probe，2026-11）：无路由 404 的网关 CPU 约 9.6µs/req（关闭时快路）→ 52.7µs（开启、纯 log 阶段：每请求池化实例化+一次 wasm 调用）→ 58.2µs（插件再做 2 次 host KV 写）；单核 404 吞吐天花板约 104k→17k/s，c=50 整体吞吐 −3.9%/−10.7%，p99 1.50→3.65ms。常规误路由流量远达不到该量级，默认开启安全；面向公网、可能遭遇敌意 404 洪水的边缘节点建议 `log_on_no_route = false`（一键回快路）并保持默认 `warn` 日志级别（`info` 下每个 404 多两行日志 I/O）。
 
 ## 关键状态与异常
 - 状态：各单元 enabled/active；`/openrusty/status` 的 `generation` 与插件错误计数。

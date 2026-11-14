@@ -82,9 +82,15 @@ bash scripts/build-plugins.sh # per-plugin unit tests + wasm build
 bash scripts/integration.sh   # end-to-end drill: 203 checks, sections §1-§34 + §70-§98
 ```
 
+Local-dev pitfall: the `#[phase]` trybuild UI tests (`phase_signature_validation`)
+can fail spuriously in sandboxed shells — cargo's rustc probe races the test
+harness pipes and poisons `target/tests/trybuild/.rustc_info.json`. It
+reproduces on a clean HEAD and never affects CI; delete that file (it
+regenerates) or rely on CI for the authoritative result.
+
 The integration drill starts echo upstreams and the gateway on test ports
 (18080/191xx) and walks through `scripts/integration.sh` sections §1-§34
-(plus the later numbered fragments §70-§97):
+(plus the later numbered fragments §70-§98):
 basic proxy, SSE, h2c, WebSocket, sticky scheduling with TTL release, hot
 reload (SIGHUP / POST, in-flight requests, KV survival, atomic rejection of
 broken plugins, reload under load with zero 5xx), passive health checks,
