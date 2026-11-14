@@ -9,6 +9,7 @@ use openrusty_proxy as proxy;
 use openrusty_wasm::host_state::now_ms;
 use openrusty_wasm::RequestSession;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 /// Peer selection outcome shared by the normal proxy path and WebSocket.
 #[derive(Debug)]
@@ -111,11 +112,50 @@ pub(crate) fn pick_peer(
     }
 }
 
-/// Mark one balancer-phase attempt as finished: the peer's in-flight
-/// gauge drops, so `least_conn` sees it as available again.
-pub(crate) fn release_peer(state: &AppState, up_rt: &UpstreamRt, idx: usize) {
-    if let Some(peer) = up_rt.up.peers.get(idx) {
-        proxy::dec_in_flight(&state.health, &up_rt.up.name, peer.addr);
+/// RAII mirror of one balancer-phase in-flight slot. `pick_peer` already
+/// incremented the peer's gauge, so arming only captures the release keys
+/// (both the plugin-pinned and the default-balancer pick path charge the
+/// gauge exactly once); `release` — or the drop that follows a client
+/// cancel mid-attempt — decrements it exactly once. Without this guard a
+/// dropped handler future leaks the charge forever and skews `least_conn`.
+pub(crate) struct PeerSlot {
+    health: Arc<proxy::HealthRegistry>,
+    upstream: String,
+    addr: SocketAddr,
+    armed: bool,
+}
+
+impl PeerSlot {
+    /// Capture the release keys for the peer `pick_peer` just picked (and
+    /// already charged). Does not increment.
+    pub(crate) fn arm(state: &AppState, up_rt: &UpstreamRt, idx: usize) -> Self {
+        let peer = &up_rt.up.peers[idx];
+        PeerSlot {
+            health: state.health.clone(),
+            upstream: up_rt.up.name.clone(),
+            addr: peer.addr,
+            armed: true,
+        }
+    }
+
+    /// Explicit release: consumes the slot and disarms it, so the drop
+    /// that inevitably follows inside `release` cannot decrement twice.
+    pub(crate) fn release(mut self) {
+        self.disarm();
+    }
+
+    /// Decrement when still armed; idempotent by the `armed` flag.
+    fn disarm(&mut self) {
+        if self.armed {
+            self.armed = false;
+            proxy::dec_in_flight(&self.health, &self.upstream, self.addr);
+        }
+    }
+}
+
+impl Drop for PeerSlot {
+    fn drop(&mut self) {
+        self.disarm();
     }
 }
 
@@ -296,12 +336,130 @@ mod tests {
 
         // Release both held slots (plus the one pick_peer itself took on
         // peer 1): peer 0 becomes the least-loaded choice again.
-        release_peer(&state, &up_rt, 0);
-        release_peer(&state, &up_rt, 0);
-        release_peer(&state, &up_rt, 1);
+        PeerSlot::arm(&state, &up_rt, 0).release();
+        PeerSlot::arm(&state, &up_rt, 0).release();
+        PeerSlot::arm(&state, &up_rt, 1).release();
         match pick_peer(&state, &up_rt, &mut session) {
             Pick::Peer(i) => assert_eq!(i, 0, "released peer must be preferred again"),
             other => panic!("expected a peer, got {other:?}"),
         }
+    }
+
+    /// In-flight gauge snapshot helper for the slot drills below.
+    fn flights(state: &AppState, up_rt: &UpstreamRt) -> Vec<usize> {
+        proxy::in_flights(&state.health, &up_rt.up.name, &up_rt.up.peers)
+    }
+
+    /// Regression (client-cancel leak): an armed slot dropped without an
+    /// explicit release must still decrement the gauge `pick_peer`
+    /// charged, returning the least_conn view to its baseline.
+    #[test]
+    fn armed_slot_drop_releases_the_pick_charge() {
+        let dir = TmpDir::new("slot-drop");
+        dir.write_config(&dir.standard_config());
+        let state = boot_state(&dir);
+        let rt = state.runtime.load();
+        let up_rt = rt.upstreams["u"].clone();
+        let baseline = flights(&state, &up_rt);
+
+        // The production sequence: pick_peer charges the gauge, the slot
+        // is armed, and the attempt future is dropped (client cancel)
+        // before any explicit release path runs.
+        proxy::inc_in_flight(&state.health, &up_rt.up.name, up_rt.up.peers[0].addr);
+        assert_eq!(flights(&state, &up_rt), vec![baseline[0] + 1]);
+        drop(PeerSlot::arm(&state, &up_rt, 0));
+        assert_eq!(
+            flights(&state, &up_rt),
+            baseline,
+            "drop must decrement the armed slot back to baseline"
+        );
+    }
+
+    /// Release disarms: the drop inside `release` itself must not
+    /// decrement a second time (no underflow, baseline preserved).
+    #[test]
+    fn slot_release_decrements_exactly_once() {
+        let dir = TmpDir::new("slot-release");
+        dir.write_config(&dir.standard_config());
+        let state = boot_state(&dir);
+        let rt = state.runtime.load();
+        let up_rt = rt.upstreams["u"].clone();
+        let baseline = flights(&state, &up_rt);
+
+        proxy::inc_in_flight(&state.health, &up_rt.up.name, up_rt.up.peers[0].addr);
+        PeerSlot::arm(&state, &up_rt, 0).release();
+        assert_eq!(
+            flights(&state, &up_rt),
+            baseline,
+            "release (and its internal drop) must net to exactly one decrement"
+        );
+    }
+
+    /// End-to-end pairing of the two production halves: both the
+    /// default-balancer and the plugin-pinned pick path charge the gauge
+    /// exactly once, and arm + drop discharges exactly that charge.
+    #[test]
+    fn pick_paths_pair_with_slot_exactly_once() {
+        let dir = TmpDir::new("slot-pick");
+        let cfg = dir
+            .standard_config()
+            .replace(
+                "  [[upstreams.peers]]\n  addr = \"127.0.0.1:9001\"",
+                "  [[upstreams.peers]]\n  addr = \"127.0.0.1:9001\"\n\n  [[upstreams.peers]]\n  addr = \"127.0.0.1:9002\"",
+            )
+            .replace("name = \"u\"\n", "name = \"u\"\nbalancer = \"least_conn\"\n");
+        dir.write_config(&cfg);
+        let state = boot_state(&dir);
+        let rt = state.runtime.load();
+        let up_rt = rt.upstreams["u"].clone();
+        let baseline = flights(&state, &up_rt);
+        let snap = state.registry.snapshot();
+        let views: Vec<PeerView> = up_rt
+            .up
+            .peers
+            .iter()
+            .map(|p| PeerView {
+                name: p.addr.to_string(),
+                addr: p.addr.to_string(),
+                healthy: true,
+            })
+            .collect();
+        let ctx = ReqCtx {
+            method: "GET".into(),
+            path: "/".into(),
+            query: String::new(),
+            version: "HTTP/1.1".into(),
+            client_addr: "127.0.0.1:40000".parse().unwrap(),
+            headers: Vec::new(),
+            route_index: None,
+            upstream: Some("u".into()),
+            peer_index: None,
+            attempts: 0,
+            tried: vec![],
+        };
+        let mut session = RequestSession::new(&state.registry, snap, ctx, views);
+
+        // Default-balancer pick: charged once, discharged once by drop.
+        match pick_peer(&state, &up_rt, &mut session) {
+            Pick::Peer(i) => {
+                assert_eq!(flights(&state, &up_rt)[i], baseline[i] + 1);
+                drop(PeerSlot::arm(&state, &up_rt, i));
+            }
+            other => panic!("expected a peer, got {other:?}"),
+        }
+        assert_eq!(flights(&state, &up_rt), baseline);
+
+        // Plugin-pinned pick (peer_index set, as a balancer-phase plugin
+        // would): same single charge / single discharge pairing.
+        session.ctx().peer_index = Some(0);
+        match pick_peer(&state, &up_rt, &mut session) {
+            Pick::Peer(i) => {
+                assert_eq!(i, 0);
+                assert_eq!(flights(&state, &up_rt)[0], baseline[0] + 1);
+                PeerSlot::arm(&state, &up_rt, i).release();
+            }
+            other => panic!("expected a peer, got {other:?}"),
+        }
+        assert_eq!(flights(&state, &up_rt), baseline);
     }
 }

@@ -4,7 +4,7 @@
 //! bytes both ways. The log phase runs when the tunnel closes (or the
 //! handshake fails).
 
-use crate::pipeline::{finish_log, pick_peer, release_peer, text_response, Pick};
+use crate::pipeline::{finish_log, pick_peer, text_response, PeerSlot, Pick};
 use crate::state::{AppState, UpstreamRt};
 use axum::body::Body;
 use axum::response::Response;
@@ -112,6 +112,10 @@ pub async fn proxy_websocket(
         };
         session.ctx().attempts += 1;
         session.ctx().peer_index = Some(idx as u32);
+        // RAII charge for this handshake attempt: pick_peer already
+        // incremented the gauge; release() — or the drop that follows a
+        // client cancel mid-handshake — decrements it exactly once.
+        let slot = PeerSlot::arm(&state, &up_rt, idx);
         let peer = up_rt.up.peers[idx];
 
         // URI scheme/authority follow the upstream TLS plan (https with
@@ -173,7 +177,7 @@ pub async fn proxy_websocket(
         match outcome {
             Some(Ok(r)) => {
                 // Release the in-flight slot: the handshake is answered.
-                release_peer(&state, &up_rt, idx);
+                slot.release();
                 break (r, idx);
             }
             Some(Err(e)) => {
@@ -185,7 +189,7 @@ pub async fn proxy_websocket(
                     now_ms(),
                 );
                 // Release the in-flight slot before trying the next peer.
-                release_peer(&state, &up_rt, idx);
+                slot.release();
                 session.ctx().mark_tried(peer.addr);
                 tracing::warn!(
                     upstream = %up_rt.up.name,
@@ -203,7 +207,7 @@ pub async fn proxy_websocket(
                     now_ms(),
                 );
                 // Release the in-flight slot before trying the next peer.
-                release_peer(&state, &up_rt, idx);
+                slot.release();
                 session.ctx().mark_tried(peer.addr);
                 tracing::warn!(
                     upstream = %up_rt.up.name,

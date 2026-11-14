@@ -9,6 +9,7 @@
 //! is a per-connection event - it is logged and never kills the
 //! listener.
 
+use crate::accept_ctl;
 use crate::h2c::{self, ProtoMode};
 use crate::shutdown::{self, InFlight};
 use openrusty_core::config::ListenerConfig;
@@ -62,6 +63,7 @@ pub(crate) async fn serve_listener(
     server_config: Arc<ServerConfig>,
     mut shutdown: watch::Receiver<bool>,
     in_flight: InFlight,
+    max_connections: usize,
 ) -> std::io::Result<()> {
     let addr = listener.local_addr()?;
     tracing::info!(
@@ -99,6 +101,14 @@ pub(crate) async fn serve_listener(
             }
             accepted = listener.accept() => match accepted {
                 Ok((stream, remote)) => {
+                    if accept_ctl::over_cap(max_connections, &in_flight) {
+                        tracing::warn!(
+                            %remote,
+                            max = max_connections,
+                            "connection cap reached; closing"
+                        );
+                        continue;
+                    }
                     let svc = svc.clone();
                     let rx = shutdown.clone();
                     let config = server_config.clone();
@@ -133,8 +143,19 @@ pub(crate) async fn serve_listener(
                     });
                 }
                 Err(e) => {
-                    // Transient accept errors must not kill the listener.
-                    tracing::debug!(error = %e, "accept failed");
+                    // Transient accept errors must not kill the listener;
+                    // exhaustion-grade ones back off instead of spinning.
+                    match accept_ctl::accept_backoff(&e) {
+                        Some(d) => {
+                            tracing::warn!(
+                                error = %e,
+                                backoff_ms = d.as_millis() as u64,
+                                "accept error; backing off"
+                            );
+                            tokio::time::sleep(d).await;
+                        }
+                        None => tracing::debug!(error = %e, "accept failed"),
+                    }
                 }
             },
         }

@@ -35,6 +35,7 @@ Commit: 7fdc55d
 ## 上线红线（部署前必读）
 - 插件故障策略 `fail_open` 为默认放行 —— 插件崩溃/超时时请求仍被放行，安全语义依赖 access 阶段显式 `fail_close`。
 - `/openrusty/*` 管理端点鉴权为**可选**（`[admin] token`，默认关闭）—— 未配置 token 时仍必须仅绑定内网/回环或由外部防火墙保护；配置后 `status/reload/metrics/shutdown` 要求 Bearer/`X-OpenRusty-Token`，`ready`/`live` 保持开放，token 随文件型 reload 轮换。
+- 管理面收敛为三层：破坏性端点 `/openrusty/shutdown`、`/openrusty/reload` 仅接受回环来源（非回环 403，即便未配置 token）；`[admin] token` 覆盖整个管理面；配置独立的 `[[server.listeners]]` 条目（`role = "admin"`）可把管理面隔离到专用 socket（数据面 socket 不再挂 `/openrusty/*`）。
 - 静态 TLS 证书在 reload 时不会重读 —— 证书轮换需重启网关（SNI 动态证书除外）。
 - upstream TLS 材料按证书文件路径寻址 —— 同路径换发新证书后，reload 沿用旧连接池（旧证书继续生效）；轮换 upstream 证书需更换文件路径再 reload，或重启网关。
 - 请求体最大 16MiB 且全程缓冲在内存 —— 大文件场景不适用，需另行限流/隔离部署。

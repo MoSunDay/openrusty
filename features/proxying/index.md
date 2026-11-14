@@ -13,13 +13,14 @@ Commit: abe419f
 - 路由与超时由 `config/openrusty.toml` 的 `[[routes]]`（`path_prefix`/`upstream`/`timeout_ms`）定义。
 
 ## 行为与规则
-- 每条路由可设 `timeout_ms`（整请求超时，`0` 为禁用）；超时返回 502。路由超时默认**不**触发换 peer 重试（区别于连接级失败），直接返回 502。
+- 生命周期超时：`server.client_body_timeout_ms`（默认 60000，0=禁用）内未读完请求体 → 408；`server.response_idle_timeout_ms`（默认 60000，0=禁用）内无响应数据块 → 流按错误截断；`server.max_connections`（默认 10000，0=无限）超限的连接立即关闭。
+- 每条路由可设 `timeout_ms`（整 attempt 超时，缺省 60000，`0` 为禁用）；超时返回 502。路由超时默认**不**触发换 peer 重试（区别于连接级失败），直接返回 502。
 - 连接级失败（建连/连接被拒等）会换一个健康 peer 重试，上限为 upstream 的 `retries`；响应一旦开始则不再重试。
 - 路由可设 `retry_on_timeout`（默认 `false`）：为 `true` 时，路由超时会在当前 peer 上记录一次失败并换下一个 peer 重试，仍受 upstream `retries` 上限约束。注意重放语义：对推理类 POST 请求，超时重试可能在另一个 peer 上重新执行该请求（双重计算开销），因此默认关闭。
 - 建连受 `connect_timeout_ms` 约束。
 - 可选主动健康检查：在 `[upstreams.health.active]` 配置（`interval_ms` 默认 1000、`timeout_ms` 默认 1000、`path` 默认 `/`、`unhealthy_threshold` 默认 2、`healthy_threshold` 默认 2），存在该表即启用。探测为对每个 peer 的 `path` 发起短 HTTP GET，非 2xx 计为失败；连续失败 `unhealthy_threshold` 次标记为不健康，连续成功 `healthy_threshold` 次恢复。最终 peer 健康 = 被动失败状态 ∧ 主动探测结果；`/openrusty/status` 按 upstream 报告主动探测状态。
 - h2c 与 HTTP/1.1 复用同一监听端口，无需分别配置；`[server] http1_only = true` 可跳过 h2c 探测仅服务 HTTP/1.1（默认 false）。
-- 建连受 `connect_timeout_ms` 约束；池内空闲 keep-alive 连接超过 `pool_idle_timeout_ms`（默认 60000）被回收。
+- 建连（TCP 连接与 TLS 握手各自受全窗口预算）受 `connect_timeout_ms` 约束；池内空闲 keep-alive 连接超过 `pool_idle_timeout_ms`（默认 60000）被回收。
 - TLS 上游：证书材料在 boot/reload **发布前**统一构建（`state::build_tls_plans`），坏材料 = reload 整体拒绝、boot fail-fast；TLS 握手失败按连接级错误归类（可换 peer 重试），CA 不匹配时网关回自身 502；https 客户端按 `(peer 地址, TLS 配置键)` 池化，同配置 reload 复用暖池，换信任锚/身份即开新池；ALPN 仅 `http/1.1`，转发的 Host 头保持 peer 地址。注意池键按配置路径：同路径下轮换证书文件**不会**因 reload 生效（需改配置路径或重启）。
 
 ## 关键状态与异常

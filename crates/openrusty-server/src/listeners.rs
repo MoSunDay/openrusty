@@ -46,6 +46,10 @@ pub struct Mount {
     pub metrics: Arc<metrics::Metrics>,
     pub egress: EgressConfig,
     pub gateway: Option<SocketAddr>,
+    /// Process-wide accepted-connection ceiling (`server.max_connections`,
+    /// 0 = unlimited) enforced by every accept loop sharing the signal's
+    /// in-flight counter.
+    pub max_connections: usize,
 }
 
 /// Pure mounting decision: pair every effective listener with the router its
@@ -79,6 +83,7 @@ pub fn mounts(state: &Arc<AppState>, listeners: &[ListenerConfig]) -> Vec<Mount>
             metrics: state.metrics.clone(),
             egress: state.static_config.egress.clone(),
             gateway: openrusty_core::config::resolve_gateway(&state.static_config.egress),
+            max_connections: state.static_config.server.max_connections,
         })
         .collect()
 }
@@ -174,9 +179,19 @@ pub async fn spawn(
         let ports = ports.clone();
         let transparent = uses_transparent(&m.listener);
         tasks.push(tokio::spawn(async move {
+            let max_connections = m.max_connections;
             match tls_cfg {
                 Some(config) => {
-                    tls::serve_listener(m.router, m.listener, listener, config, rx, in_flight).await
+                    tls::serve_listener(
+                        m.router,
+                        m.listener,
+                        listener,
+                        config,
+                        rx,
+                        in_flight,
+                        max_connections,
+                    )
+                    .await
                 }
                 None if transparent => {
                     transparent::serve_listener(
@@ -191,6 +206,7 @@ pub async fn spawn(
                         ports,
                         rx,
                         in_flight,
+                        max_connections,
                     )
                     .await
                 }
@@ -202,6 +218,7 @@ pub async fn spawn(
                         rx,
                         h2c::conn_timeouts(),
                         in_flight,
+                        max_connections,
                     )
                     .await
                 }

@@ -55,6 +55,9 @@ fn cfg(dir: &str) -> Config {
             listeners: Vec::new(),
             shutdown_grace_ms: 5_000,
             log_file: None,
+            max_connections: 10_000,
+            client_body_timeout_ms: 60_000,
+            response_idle_timeout_ms: 60_000,
         },
         admin: Default::default(),
         plugins: PluginsConfig {

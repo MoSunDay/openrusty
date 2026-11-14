@@ -99,9 +99,14 @@ impl Service<Uri> for HttpsConnector {
                     ))
                 })??;
             tcp.set_nodelay(true)?;
-            let stream = tls
-                .connect(server_name, tcp)
+            let stream = tokio::time::timeout(timeout, tls.connect(server_name, tcp))
                 .await
+                .map_err(|_| -> Self::Error {
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("TLS handshake to {addr} timed out after {timeout:?}"),
+                    ))
+                })?
                 .map_err(|e| -> Self::Error { Box::new(std::io::Error::other(e)) })?;
             Ok(TlsStream(TokioIo::new(stream)))
         })
@@ -110,3 +115,50 @@ impl Service<Uri> for HttpsConnector {
 
 /// A pooled hyper HTTP/1 client bound to the TLS connector.
 pub type HttpsClient = hyper_util::client::legacy::Client<HttpsConnector, HttpBody>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tls::build;
+    use openrusty_core::config::UpstreamTlsConfig;
+
+    /// A peer that accepts TCP but never answers the handshake must
+    /// fail fast with a TimedOut error, not hang the caller.
+    #[tokio::test]
+    async fn handshake_timeout_is_bounded() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                drop(sock);
+            }
+        });
+
+        let cfg = UpstreamTlsConfig {
+            server_name: "localhost".into(),
+            ca_cert: None,
+            client_cert: None,
+            client_key: None,
+            insecure_skip_verify: true,
+        };
+        let tls = build(&cfg).unwrap();
+        let mut connector = HttpsConnector {
+            addr,
+            server_name: ServerName::try_from(tls.server_name.clone()).unwrap(),
+            tls: Arc::clone(&tls.config),
+            connect_timeout: Duration::from_millis(300),
+        };
+
+        let call = Service::call(&mut connector, "https://127.0.0.1:1/".parse().unwrap());
+        let err = tokio::time::timeout(Duration::from_secs(3), call)
+            .await
+            .expect("handshake timeout bounds the call")
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+            Some(std::io::ErrorKind::TimedOut)
+        );
+        assert!(err.to_string().contains("TLS handshake"), "got: {err}");
+    }
+}

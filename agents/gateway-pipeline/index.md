@@ -24,7 +24,7 @@ Commit: 681ad49
 - egress 三态（`egress.rs`）：direct/gateway/deny 纯决策矩阵 + 处置计数；gateway 明文字节透传，dial 失败/超 3s fail-close。
 - ingress 接线（`ingress/`）：每个资源路径一个 watch loop（防抖 200ms），第二防抖窗合并后 render+apply；冲突/渲染错误拒绝整次 apply 保留旧运行时（stale-serve）；成功时按当前插件代数原子发布，不重编译插件。
 - TLS（`tls/`）：SNI 动态解析器全 TLS 监听器共享；ingress Secret 命中优先、静态对兜底 miss（两者皆无握手失败）；轮换只影响新握手。
-- 生命周期（`shutdown.rs`）：SIGTERM/SIGINT 与 `POST /openrusty/shutdown` 同一信号，三段式（停 accept → 有界 drain，`shutdown_grace_ms` 默认 5000 → 汇总日志）；`/openrusty/ready` draining 时 503、`/openrusty/live` 恒 200。
+- 生命周期（`shutdown.rs`）：SIGTERM/SIGINT 与 `POST /openrusty/shutdown`（loopback-only，同 reload）同一信号，三段式（停 accept → 有界 drain，`shutdown_grace_ms` 默认 5000 → 汇总日志）；`/openrusty/ready` draining 时 503、`/openrusty/live` 恒 200。
 
 ## 核心链路
 1. 请求进入 → `h2c` accept 循环识别 HTTP/1.1 或 h2c，注入 `ConnectInfo`（远端地址）。
@@ -36,7 +36,7 @@ Commit: 681ad49
 ## 依赖与接口
 - 依赖 `openrusty-core`（config/context/Decision）、`openrusty-wasm`（`PluginRegistry` 快照）、`openrusty-proxy`（forward/tunnel/health）。
 - 对外接口：监听端口上的全部网关行为 + `GET /openrusty/status` + `POST /openrusty/reload` + `GET /openrusty/metrics` + `GET /openrusty/ready` + `GET /openrusty/live` + `POST /openrusty/shutdown` + `POST /api/v1/dynamic/{name}`（`dynamic_api.rs`，`[dynamic]` 启用时）+ `PUT/DELETE /openrusty/dynamic/{name}`、`GET /openrusty/dynamic`（`dynamic_admin.rs`）+ `{method,base path}→module` 绑定表（`dynamic_routes.rs`：fallback 在代理路由匹配前查表、胜过 `[[routes]]` 前缀；`/api/*` 与 `/api` 同槽互替、精确先于最长前缀；配置 `[[dynamic.routes]]` 每次 reload 重申、运行时绑定存活）+ 一次性子命令 `openrusty iptables-init`、`openrusty inject`。
-- 代码锚点：`crates/openrusty-server/src/{main,h2c,app,pipeline,ws,body_filter,reload,active_probe,metrics,dynamic_api,dynamic_admin,dynamic_routes,resp_shortcut}.rs`；`{listeners,transparent,egress,shutdown,sd_listen,check,logging}.rs`（sd_listen=socket activation fd 继承、check=`-t` 干跑、logging=文件日志+USR1 reopen） 与 `{tls,ingress,init,inject}/` 子模块、`crates/openrusty-k8s/`（被消费库）。
+- 代码锚点：`crates/openrusty-server/src/{main,h2c,app,pipeline,ws,body_filter,reload,active_probe,metrics,dynamic_api,dynamic_admin,dynamic_routes,resp_shortcut}.rs`；`{listeners,accept_ctl,transparent,egress,shutdown,sd_listen,check,logging}.rs`（sd_listen=socket activation fd 继承、check=`-t` 干跑、logging=文件日志+USR1 reopen） 与 `{tls,ingress,init,inject}/` 子模块、`crates/openrusty-k8s/`（被消费库）。
 
 ## 关联模块
 - [WASM 插件运行时](../wasm-runtime/index.md)

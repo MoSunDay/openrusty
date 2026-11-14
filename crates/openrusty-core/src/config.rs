@@ -91,6 +91,28 @@ pub struct ServerConfig {
     /// `openrusty_server::shutdown`.
     #[serde(default = "default_shutdown_grace_ms")]
     pub shutdown_grace_ms: u64,
+    /// Concurrent accepted-connection ceiling across all listeners
+    /// (0 = unlimited); over-cap sockets are accepted then closed.
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
+    /// Budget for reading one request body, milliseconds (0 =
+    /// unlimited; nginx `client_body_timeout`); over-budget gets 408.
+    #[serde(default = "default_client_body_timeout_ms")]
+    pub client_body_timeout_ms: u64,
+    /// Idle ceiling between upstream response chunks, milliseconds
+    /// (0 = unlimited; nginx `proxy_read_timeout`); stalls fail.
+    #[serde(default = "default_response_idle_timeout_ms")]
+    pub response_idle_timeout_ms: u64,
+}
+
+fn default_max_connections() -> usize {
+    10_000
+}
+fn default_client_body_timeout_ms() -> u64 {
+    60_000
+}
+fn default_response_idle_timeout_ms() -> u64 {
+    60_000
 }
 
 fn default_log_level() -> String {
@@ -308,8 +330,14 @@ pub struct RouteConfig {
     #[serde(default)]
     pub exact: bool,
     pub upstream: String,
-    #[serde(default)]
+    /// Whole-attempt timeout, milliseconds. Unset routes default to
+    /// 60s; an explicit `timeout_ms = 0` opts out (unbounded attempt).
+    #[serde(default = "default_route_timeout_ms")]
     pub timeout_ms: u64,
+}
+
+fn default_route_timeout_ms() -> u64 {
+    60_000
 }
 
 /// Read and parse the TOML configuration file, then validate it.
@@ -497,6 +525,11 @@ upstream = "vllm"
         let cfg: Config = toml::from_str(GOOD).unwrap();
         validate(&cfg).unwrap();
         assert_eq!(cfg.plugins.timeout_ms, 50);
+        assert_eq!(cfg.server.max_connections, 10_000);
+        assert_eq!(cfg.server.client_body_timeout_ms, 60_000);
+        assert_eq!(cfg.server.response_idle_timeout_ms, 60_000);
+        // Route timeout absent from GOOD: safe default, not unlimited.
+        assert_eq!(cfg.routes[0].timeout_ms, 60_000);
         assert_eq!(cfg.plugins.on_failure, FailPolicy::FailOpen);
         assert!(cfg.plugins.log_on_no_route);
         assert_eq!(cfg.upstreams[0].balancer, BalancerKind::Swrr);

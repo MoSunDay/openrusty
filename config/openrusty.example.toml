@@ -21,6 +21,17 @@ log_level = "warn"
 # three-phase shutdown (stop accept -> drain -> summary). Connections still
 # active when the grace elapses are force-closed. Default is 5000.
 # shutdown_grace_ms = 5000
+# Ceiling on concurrently accepted connections across all listeners
+# (0 = unlimited). Over-cap sockets are accepted then closed immediately.
+# max_connections = 10000
+# Budget for reading one request body, milliseconds (0 = unlimited; nginx
+# client_body_timeout). A client that trickles its body slower than this
+# gets 408 and loses the connection.
+# client_body_timeout_ms = 60000
+# Idle ceiling between upstream response chunks, milliseconds (0 =
+# unlimited; nginx proxy_read_timeout). Stalled response streams fail
+# mid-body once no chunk arrives for this long.
+# response_idle_timeout_ms = 60000
 
 [plugins]
 # Directory scanned for *.wasm plugin modules (loaded in `order`, else sorted by file name).
@@ -122,7 +133,7 @@ connect_timeout_ms = 2000
 # Requests whose path starts with this prefix are forwarded to `upstream`.
 path_prefix = "/v1"
 upstream = "vllm"
-# Whole-request timeout (milliseconds); 0 disables.
+# Whole-attempt timeout (milliseconds). Unset defaults to 60000; 0 disables.
 timeout_ms = 30000
 # Optional exact host constraint: only requests whose Host header (port
 # stripped, case-insensitive) equals this value match the route. Routes

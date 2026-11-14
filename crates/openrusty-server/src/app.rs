@@ -12,8 +12,9 @@
 //! - `GET /openrusty/live`: `200 {"status":"live"}` unconditionally. The
 //!   process answering is alive, draining or not: livez and readyz stay
 //!   orthogonal (k8s semantics).
-//! - `POST /openrusty/shutdown`: flips the unified signal (equivalent to
-//!   SIGTERM) and answers `200 {"status":"shutting down"}` immediately. The
+//! - `POST /openrusty/shutdown`: loopback-only (same guard as reload);
+//!   flips the unified signal (equivalent to SIGTERM) and answers
+//!   `200 {"status":"shutting down"}` immediately. The
 //!   response itself is an in-flight request and completes through the
 //!   normal graceful drain; the bounded wait for the listeners runs in
 //!   `shutdown::run`, driven by the binary (or an embedder).
@@ -271,12 +272,19 @@ async fn live() -> Response {
     (StatusCode::OK, Json(json!({"status": "live"}))).into_response()
 }
 
-/// Shutdown trigger (`POST /openrusty/shutdown`): equivalent to SIGTERM.
-/// Flips the unified signal and answers 200 right away - the flip only
-/// stops *accepting*, so this response still goes out through the normal
-/// graceful drain. The bounded wait and the summary log live in
-/// `shutdown::run`, which the binary drives after any trigger.
-async fn shutdown_endpoint(State(state): State<Arc<AppState>>) -> Response {
+/// Shutdown trigger (`POST /openrusty/shutdown`): equivalent to SIGTERM,
+/// loopback-only (same guard as reload). Flips the unified signal and
+/// answers 200 right away - the flip only stops *accepting*, so this
+/// response still goes out through the normal graceful drain. The bounded
+/// wait and the summary log live in `shutdown::run`, which the binary
+/// drives after any trigger.
+async fn shutdown_endpoint(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+) -> Response {
+    if !remote.ip().is_loopback() {
+        return text_response(403, "403 loopback only\n");
+    }
     let _ = state.shutdown.tx.send(true);
     tracing::warn!("shutdown requested via admin endpoint");
     (StatusCode::OK, Json(json!({"status": "shutting down"}))).into_response()
@@ -458,6 +466,40 @@ mod tests {
         let resp = svc
             .clone()
             .oneshot(request("POST", "/openrusty/shutdown", "127.0.0.1:40011"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn shutdown_from_non_loopback_is_forbidden() {
+        let dir = TmpDir::new("shutdown403");
+        dir.write_config(&dir.standard_config());
+        let state = boot_state(&dir);
+        let svc = router(state.clone()).into_service::<axum::body::Body>();
+
+        let resp = svc
+            .oneshot(request("POST", "/openrusty/shutdown", "8.8.8.8:1"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403);
+        // The guard rejects before touching the signal: a stray remote
+        // cannot drain the instance.
+        assert!(
+            !*state.shutdown.rx.borrow(),
+            "403 must not flip the shutdown signal"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_from_loopback_succeeds() {
+        let dir = TmpDir::new("shutdown200");
+        dir.write_config(&dir.standard_config());
+        let state = boot_state(&dir);
+        let svc = router(state).into_service::<axum::body::Body>();
+
+        let resp = svc
+            .oneshot(request("POST", "/openrusty/shutdown", "127.0.0.1:40015"))
             .await
             .unwrap();
         assert_eq!(resp.status(), 200);

@@ -19,7 +19,7 @@ use std::time::Duration;
 /// Request body buffering ceiling (16 MiB).
 const MAX_BODY: usize = 16 * 1024 * 1024;
 
-pub(crate) use crate::pipeline_peer::{pick_peer, release_peer, Pick};
+pub(crate) use crate::pipeline_peer::{pick_peer, PeerSlot, Pick};
 
 /// Run the log phase exactly once for a short-circuited request, then
 /// drain the session's per-phase stats into the metrics collector (the
@@ -363,8 +363,25 @@ pub async fn handle_request(
         );
     }
 
-    // 8. Buffer the request body.
-    let body = match axum::body::to_bytes(req.into_body(), MAX_BODY).await {
+    // 8. Buffer the request body, bounded by the client body timeout
+    // (0 disables): a slowloris body can no longer pin the connection.
+    let body_timeout = (state.static_config.server.client_body_timeout_ms > 0)
+        .then(|| Duration::from_millis(state.static_config.server.client_body_timeout_ms));
+    let read = axum::body::to_bytes(req.into_body(), MAX_BODY);
+    let body_res = match body_timeout {
+        Some(t) => match tokio::time::timeout(t, read).await {
+            Ok(r) => r,
+            Err(_) => {
+                finish_log(&state, &mut session, 408);
+                return (
+                    text_response(408, "408 request timeout\n"),
+                    Some(route_label),
+                );
+            }
+        },
+        None => read.await,
+    };
+    let body = match body_res {
         Ok(b) => b,
         Err(_) => {
             finish_log(&state, &mut session, 413);
@@ -436,6 +453,10 @@ pub async fn handle_request(
             }
         };
         session.ctx().peer_index = Some(idx as u32);
+        // RAII charge for this attempt: pick_peer already incremented the
+        // peer's gauge; release() — or the drop that follows a client
+        // cancel mid-attempt — decrements it exactly once.
+        let slot = PeerSlot::arm(&state, &up_rt, idx);
 
         let peer = up_rt.up.peers[idx];
         let fwd = proxy::ForwardRequest {
@@ -459,7 +480,7 @@ pub async fn handle_request(
                 // windows must be judged against when the outcome happened.
                 proxy::record_success(&state.health, &up_rt.up.name, idx, now_ms());
                 // Release the in-flight slot: the attempt is answered.
-                release_peer(&state, &up_rt, idx);
+                slot.release();
                 state.metrics.record_attempt(&up_rt.up.name, RESULT_SUCCESS);
                 resp = Some(r);
                 break;
@@ -476,7 +497,7 @@ pub async fn handle_request(
                     .metrics
                     .record_attempt(&up_rt.up.name, RESULT_CONNECT_FAIL);
                 // Release the in-flight slot before retrying/returning.
-                release_peer(&state, &up_rt, idx);
+                slot.release();
                 let kind = proxy::failure_kind(&e);
                 if proxy::may_retry(&method, kind) {
                     // Never revisit a peer this request already tried.
@@ -503,7 +524,7 @@ pub async fn handle_request(
                 );
                 state.metrics.record_attempt(&up_rt.up.name, RESULT_TIMEOUT);
                 // Release the in-flight slot before retrying/returning.
-                release_peer(&state, &up_rt, idx);
+                slot.release();
                 // A timed-out attempt may have delivered the request, so a
                 // replay is only allowed for idempotent methods.
                 if proxy::may_retry(&method, proxy::FailureKind::Timeout)
@@ -556,12 +577,17 @@ pub async fn handle_request(
         .addr
         .to_string();
     let session = Arc::new(Mutex::new(session));
+    // Response-stream idle ceiling (0 disables): a stalled upstream must
+    // truncate the stream instead of pinning both sides forever.
+    let idle_timeout = (state.static_config.server.response_idle_timeout_ms > 0)
+        .then(|| Duration::from_millis(state.static_config.server.response_idle_timeout_ms));
     let filtered = FilteredBody::new(
         session,
         resp.into_body(),
         status,
         peer_name,
         Some(state.metrics.clone()),
+        idle_timeout,
     );
 
     let mut builder = Response::builder().status(status);
@@ -582,5 +608,7 @@ pub async fn handle_request(
         .unwrap_or_else(|_| (text_response(500, "500 bad response\n"), Some(route_label)))
 }
 
+#[cfg(test)]
+mod body_timeout_tests;
 #[cfg(test)]
 mod tests;

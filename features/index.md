@@ -12,6 +12,7 @@ Commit: 86fac98
 - Upstream TLS —— `[[upstreams]] tls` 节：https 上游（CA/mTLS/SNI，reload 前置校验），mesh mTLS 的出向底座（[changelog 2026-09-05](./changelog/2026-09-05/upstream-tls.md)）
 - 生命周期（`-t` 干跑 / 日志轮转 / socket activation 热重启 / 信号语义）—— 详见 [运维与部署](./ops/index.md) 与 [changelog 2026-09-15](./changelog/2026-09-15/lifecycle.md)
 - [运维与部署](./ops/index.md) —— `/openrusty/status`、systemd 开机自启、配置加载、三层验证
+- 稳定性加固 —— 破坏性端点 loopback-only、`server.max_connections` 准入上限、accept 退避、TLS 握手超时、route timeout 安全缺省、in-flight RAII 释放、client body / response idle 超时（[changelog 2026-11-14](./changelog/2026-11-14/stability-p0-hardening.md)）
 - [K8s 三形态](./k8s-forms/index.md) —— sidecar 透明拦截、ingress watch+TLS、egress 三态；iptables-init/inject/chart 部署面
 
 ## Changelog

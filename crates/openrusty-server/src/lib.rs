@@ -14,6 +14,7 @@
 //! `metrics_render` stays a private submodule of [`metrics`] (its render
 //! point is re-exported as [`metrics::render`]).
 
+pub mod accept_ctl;
 pub mod active_probe;
 pub mod admin_auth;
 pub mod app;

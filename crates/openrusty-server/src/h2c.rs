@@ -29,6 +29,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 use tower::ServiceExt;
 
+use crate::accept_ctl;
 use crate::shutdown::{self, InFlight};
 
 /// Connection-level timeouts applied to every accepted socket.
@@ -159,6 +160,7 @@ pub async fn serve(
         shutdown,
         conn_timeouts(),
         Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        0,
     )
     .await
 }
@@ -168,6 +170,8 @@ pub async fn serve(
 /// task per bound socket, and so tests can bind port 0, learn the port, and
 /// inject custom timeouts. On the shutdown flip the loop ends; the accepted
 /// connections keep draining (and are counted in `in_flight` until done).
+/// `max_connections` caps that process-wide count (0 = unlimited): over-cap
+/// sockets are closed immediately, without being served or counted.
 pub async fn serve_listener(
     router: axum::Router,
     listener: tokio::net::TcpListener,
@@ -175,6 +179,7 @@ pub async fn serve_listener(
     mut shutdown: watch::Receiver<bool>,
     timeouts: ConnTimeouts,
     in_flight: InFlight,
+    max_connections: usize,
 ) -> std::io::Result<()> {
     let addr = listener.local_addr()?;
     tracing::info!(%addr, http1_only, "listening (http/1.1 + h2c on one port)");
@@ -205,6 +210,14 @@ pub async fn serve_listener(
             }
             accepted = listener.accept() => match accepted {
                 Ok((stream, remote)) => {
+                    if accept_ctl::over_cap(max_connections, &in_flight) {
+                        tracing::warn!(
+                            %remote,
+                            max = max_connections,
+                            "connection cap reached; closing"
+                        );
+                        continue;
+                    }
                     let svc = svc.clone();
                     let rx = shutdown.clone();
                     in_flight.fetch_add(1, Ordering::Relaxed);
@@ -224,8 +237,19 @@ pub async fn serve_listener(
                     });
                 }
                 Err(e) => {
-                    // Transient accept errors must not kill the listener.
-                    tracing::debug!(error = %e, "accept failed");
+                    // Transient accept errors must not kill the listener;
+                    // exhaustion-grade ones back off instead of spinning.
+                    match accept_ctl::accept_backoff(&e) {
+                        Some(d) => {
+                            tracing::warn!(
+                                error = %e,
+                                backoff_ms = d.as_millis() as u64,
+                                "accept error; backing off"
+                            );
+                            tokio::time::sleep(d).await;
+                        }
+                        None => tracing::debug!(error = %e, "accept failed"),
+                    }
                 }
             },
         }
@@ -375,11 +399,13 @@ mod tests {
     }
 
     /// Boot a real router on an ephemeral port with the given timeouts and
-    /// return the bound address (the shutdown sender is kept alive by the
-    /// caller; dropping it stops the accept loop and drains connections).
+    /// accepted-connection cap (0 = unlimited) and return the bound address
+    /// (the shutdown sender is kept alive by the caller; dropping it stops
+    /// the accept loop and drains connections).
     async fn spawn_server(
         dir: &TmpDir,
         timeouts: ConnTimeouts,
+        max_connections: usize,
     ) -> (SocketAddr, watch::Sender<bool>) {
         let state = boot_state(dir);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -392,6 +418,7 @@ mod tests {
             rx,
             timeouts,
             shutdown::new_signal().in_flight,
+            max_connections,
         ));
         (addr, tx)
     }
@@ -424,6 +451,7 @@ mod tests {
             rx,
             test_timeouts(),
             shutdown::new_signal().in_flight,
+            0,
         ));
 
         let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -448,7 +476,7 @@ mod tests {
     async fn h2c_stalled_request_head_is_closed_after_header_timeout() {
         let dir = TmpDir::new("h2c-stall");
         dir.write_config(&dir.standard_config());
-        let (addr, _tx) = spawn_server(&dir, test_timeouts()).await;
+        let (addr, _tx) = spawn_server(&dir, test_timeouts(), 0).await;
 
         let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
         // A partial head (enough to pass protocol sniffing) that never
@@ -477,7 +505,7 @@ mod tests {
     async fn client_eof_closes_the_connection_promptly() {
         let dir = TmpDir::new("h2c-eof");
         dir.write_config(&dir.standard_config());
-        let (addr, _tx) = spawn_server(&dir, test_timeouts()).await;
+        let (addr, _tx) = spawn_server(&dir, test_timeouts(), 0).await;
 
         let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
         // Half-close: the client is done and will never send a head. The
@@ -498,7 +526,7 @@ mod tests {
     async fn requests_still_served_with_conn_timers_installed() {
         let dir = TmpDir::new("h2c-timers-ok");
         dir.write_config(&dir.standard_config());
-        let (addr, _tx) = spawn_server(&dir, test_timeouts()).await;
+        let (addr, _tx) = spawn_server(&dir, test_timeouts(), 0).await;
 
         let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
         let req = "GET /openrusty/status HTTP/1.1\r\nHost: gw\r\nConnection: close\r\n\r\n";
@@ -512,6 +540,43 @@ mod tests {
         assert!(
             head.starts_with("HTTP/1.1 200"),
             "expected 200 from /openrusty/status, got: {head}"
+        );
+    }
+
+    #[tokio::test]
+    async fn over_cap_connection_is_closed_without_being_served() {
+        let dir = TmpDir::new("h2c-cap");
+        dir.write_config(&dir.standard_config());
+        // A head timeout long enough that the held connection stays
+        // in-flight for the whole test; the cap is one connection.
+        let hold = ConnTimeouts {
+            header_read: Duration::from_secs(10),
+            ..test_timeouts()
+        };
+        let (addr, _tx) = spawn_server(&dir, hold, 1).await;
+
+        // Connection #1: accepted and counted, holds the cap.
+        let mut held = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Connection #2 must be refused at the door: closed promptly,
+        // without a spawn and without being counted.
+        let mut refused = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), read_until_closed(&mut refused))
+            .await
+            .expect("over-cap connection was not closed promptly");
+
+        // The held connection still owns the slot and serves normally.
+        let req = "GET /openrusty/status HTTP/1.1\r\nHost: gw\r\nConnection: close\r\n\r\n";
+        held.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), held.read_to_end(&mut raw))
+            .await
+            .expect("held connection never completed its request")
+            .expect("read error on held connection");
+        assert!(
+            String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 200"),
+            "held connection should be served, got: {}",
+            String::from_utf8_lossy(&raw)
         );
     }
 }
