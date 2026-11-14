@@ -95,7 +95,7 @@ fn memory_slot_bytes(max_memory_mb: u32) -> usize {
     const MAX_SLOT: usize = 4 * 1024 * 1024 * 1024 - WASM_PAGE;
     let bytes = (max_memory_mb as usize).saturating_mul(1024 * 1024);
     // Round up to a page, then clamp.
-    ((bytes + WASM_PAGE - 1) / WASM_PAGE * WASM_PAGE).min(MAX_SLOT)
+    (bytes.div_ceil(WASM_PAGE) * WASM_PAGE).min(MAX_SLOT)
 }
 
 pub struct PluginRegistry {

@@ -153,12 +153,12 @@ mod tests {
     #[test]
     fn body_key_returns_buffered_request_body() {
         let body: &[u8] = br#"{"cache_salt":"agent:s1"}"#;
-        assert_eq!(&*req_meta_payload(&ctx(), body, "body"), &body[..]);
+        assert_eq!(&*req_meta_payload(&ctx(), body, "body"), body);
     }
 
     #[test]
     fn body_key_is_empty_before_buffering() {
-        assert!((&*req_meta_payload(&ctx(), &[], "body")).is_empty());
+        assert!(req_meta_payload(&ctx(), &[], "body").is_empty());
     }
 
     #[test]
@@ -176,11 +176,11 @@ mod tests {
             &*req_meta_payload(&c, &[], "header:x-task"),
             b"t1".as_slice()
         );
-        assert!((&*req_meta_payload(&c, &[], "no_such_key")).is_empty());
+        assert!(req_meta_payload(&c, &[], "no_such_key").is_empty());
         // No upstream selected: empty, not an error.
         let mut bare = ctx();
         bare.upstream = None;
-        assert!((&*req_meta_payload(&bare, &[], "upstream")).is_empty());
+        assert!(req_meta_payload(&bare, &[], "upstream").is_empty());
     }
 
     #[test]
