@@ -70,3 +70,7 @@ fi
 
 echo "== built $built plugin(s):"
 ls -l "$OUT_DIR"/*.wasm
+
+# This is the artifact dir, not the live plugin dir (it also holds demo
+# plugins such as dynamic-echo). Enable a plugin by symlinking it into the
+# configured [plugins] dir, e.g. build/plugins-enabled (see README).

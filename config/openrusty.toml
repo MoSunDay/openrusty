@@ -11,8 +11,8 @@ log_level = "warn"
 # Directory scanned for *.wasm plugin modules (loaded in `order`, else sorted by file name).
 # `build/plugins` holds every artifact of scripts/build-plugins.sh, demo
 # plugins included (dynamic-echo answers every request itself); the live
-# gateway loads only the symlinked subset in build/plugins-enabled (see
-# README "Run as a service").
+# gateway loads only the symlinked subset in build/plugins-enabled; see
+# README "Which plugins the live gateway loads".
 dir = "build/plugins-enabled"
 # Execution order of plugins within a phase. Plugins missing from the list run after, by name.
 order = ["vllm-kv-scheduler"]

@@ -63,16 +63,29 @@ curl -X POST localhost:8180/openrusty/reload
 
 ```bash
 cargo build --release -p openrusty-server
-cargo build --release -p openrusty-server --example echo_upstream
 sudo bash scripts/install-service.sh
 ```
 
-Installs and enables `openrusty.service` (gateway on `127.0.0.1:8180`) plus
-three demo echo upstreams `openrusty-echo@9001/9002/9003.service`, all
-started now and on boot. The script is idempotent: re-running it restarts
-the units so freshly built binaries are picked up. Logs live in journald
+Installs and enables `openrusty.service` (the gateway) plus
+`openrusty.socket`, which binds the configured listeners and hands the
+sockets to the gateway; both start now and on boot. The script first
+dry-runs `openrusty -t` on the config and refuses an empty plugin set
+(see below), then is idempotent: re-running it restarts the units so
+freshly built binaries are picked up. Logs live in journald
 (`journalctl -u openrusty`); stop/disable with
-`systemctl disable --now openrusty.service` (same for the echo instances).
+`systemctl disable --now openrusty.service openrusty.socket`.
+
+The three demo echo upstreams (`openrusty-echo@9001/9002/9003.service`,
+served by the `echo_upstream` example) are opt-in and not needed in
+production:
+
+```bash
+cargo build --release -p openrusty-server --example echo_upstream
+sudo OPENRUSTY_DEMO_ECHO=1 bash scripts/install-service.sh
+```
+
+Without the flag, the script disables and removes echo units left by an
+earlier install.
 
 ### Which plugins the live gateway loads
 
@@ -89,6 +102,11 @@ ln -sfn ../plugins/vllm-kv-scheduler.wasm build/plugins-enabled/vllm-kv-schedule
 curl -X POST localhost:8180/openrusty/reload
 curl localhost:8180/openrusty/status   # "plugins" lists exactly the enabled set
 ```
+
+`build/plugins-enabled` is not tracked and no script creates it:
+`scripts/install-service.sh` dry-runs `openrusty -t` before touching
+systemd and refuses an empty plugin set, so a fresh checkout cannot come
+up silently with zero plugins.
 
 ## Tests
 
