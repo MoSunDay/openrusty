@@ -98,7 +98,7 @@ echo "wrote $ECHO_UNIT"
 # --- 4. write the gateway unit ----------------------------------------------
 cat > "$GATEWAY_UNIT" << UNIT
 # OpenRusty gateway. WorkingDirectory is required: the config references
-# the relative plugin dir "build/plugins".
+# a plugin dir relative to the repo (build/plugins-enabled).
 [Unit]
 Description=OpenRusty WASM plugin gateway
 # systemd binds the listeners (openrusty.socket) and passes the fds via

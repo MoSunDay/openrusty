@@ -74,6 +74,22 @@ the units so freshly built binaries are picked up. Logs live in journald
 (`journalctl -u openrusty`); stop/disable with
 `systemctl disable --now openrusty.service` (same for the echo instances).
 
+### Which plugins the live gateway loads
+
+`scripts/build-plugins.sh` writes every plugin (the demo ones too:
+`dynamic-echo`, `dynamic-reverse`, `kv-probe`) into `build/plugins`.
+`dynamic-echo` answers every request itself, so that directory must not be
+the live plugin dir. The tracked `config/openrusty.toml` therefore points
+`plugins.dir` at `build/plugins-enabled`, a directory of symlinks holding
+only the production set. Enable a plugin with a symlink and hot-reload:
+
+```bash
+mkdir -p build/plugins-enabled
+ln -sfn ../plugins/vllm-kv-scheduler.wasm build/plugins-enabled/vllm-kv-scheduler.wasm
+curl -X POST localhost:8180/openrusty/reload
+curl localhost:8180/openrusty/status   # "plugins" lists exactly the enabled set
+```
+
 ## Tests
 
 ```bash
